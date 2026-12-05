@@ -14,6 +14,7 @@
     "test:backend": "tsx scripts/test-backend.ts",
     "test:long": "tsx scripts/test-long-duration.ts",
     "test:signage": "tsx scripts/test-signage.ts",
+    "test:migration": "tsx scripts/test-migration.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {

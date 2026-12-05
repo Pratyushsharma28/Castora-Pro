@@ -74,10 +74,112 @@ export interface ScreenSyncPayload {
   }>;
 }
 
+export interface SqliteMigrationRow {
+  id: string;
+  applied_at: string;
+}
+
+export interface SqliteWorkspaceRow {
+  id: string;
+  host_token_hash: string;
+  recovery_code_hash: string;
+  created_at: string;
+}
+
+export interface SqliteMediaRow {
+  id: string;
+  workspace_id: string;
+  original_name: string;
+  display_name: string;
+  media_kind: string;
+  mime_type: string;
+  format: string;
+  size_bytes: number;
+  duration_sec: number | null;
+  width: number | null;
+  height: number | null;
+  sha256: string;
+  storage_provider: string;
+  storage_key: string;
+  upload_status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SqlitePlaylistRow {
+  id: string;
+  workspace_id: string;
+  name: string;
+  description: string;
+  loop_playlist: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SqlitePlaylistItemRow {
+  id: string;
+  playlist_id: string;
+  media_id: string;
+  sort_order: number;
+  image_duration_sec: number;
+  repeat_count: number;
+  play_until_end: number;
+  created_at: string;
+}
+
+export interface SqliteScreenRow {
+  id: string;
+  workspace_id: string;
+  slot_number: number;
+  screen_code: string;
+  name: string;
+  platform: string;
+  device_type: string;
+  device_id: string | null;
+  paired_from_room_id: string | null;
+  token_hash: string | null;
+  assigned_playlist_id: string | null;
+  playback_command: string;
+  playback_state: string;
+  current_item_id: string | null;
+  current_media_id: string | null;
+  current_media_name: string | null;
+  current_position_sec: number;
+  total_playback_sec: number;
+  last_sync_at: string | null;
+  last_sync_error: string | null;
+  last_seen_at: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SqliteDeviceCacheRow {
+  screen_id: string;
+  media_id: string;
+  status: string;
+  sha256: string;
+  bytes_cached: number;
+  bytes_total: number;
+  synced_at: string | null;
+  error_message: string | null;
+}
+
+export interface SqliteSignageSnapshot {
+  migrations: SqliteMigrationRow[];
+  workspaces: SqliteWorkspaceRow[];
+  media: SqliteMediaRow[];
+  playlists: SqlitePlaylistRow[];
+  playlistItems: SqlitePlaylistItemRow[];
+  screens: SqliteScreenRow[];
+  deviceCache: SqliteDeviceCacheRow[];
+}
+
 export interface SignageStore {
   readonly dbProvider: SignageDbProvider;
   init(): Promise<void>;
   close(): Promise<void>;
+  exportSnapshot?(): Promise<SqliteSignageSnapshot>;
 
   bootstrapWorkspace(params?: {
     workspaceId?: string;
@@ -537,6 +639,78 @@ class SqliteSignageRepository implements SignageStore {
     if (this.db) {
       this.db.close();
       this.db = null;
+    }
+  }
+
+  async exportSnapshot(): Promise<SqliteSignageSnapshot> {
+    const db = this.getDb();
+    db.exec('BEGIN;');
+    try {
+      const migrations = db
+        .prepare('SELECT id, applied_at FROM signage_migrations ORDER BY applied_at ASC, id ASC')
+        .all() as unknown as SqliteMigrationRow[];
+      const workspaces = db
+        .prepare('SELECT id, host_token_hash, recovery_code_hash, created_at FROM signage_workspaces ORDER BY created_at ASC, id ASC')
+        .all() as unknown as SqliteWorkspaceRow[];
+      const media = db
+        .prepare(
+          `SELECT id, workspace_id, original_name, display_name, media_kind, mime_type, format,
+                  size_bytes, duration_sec, width, height, sha256, storage_provider, storage_key,
+                  upload_status, created_at, updated_at
+           FROM signage_media
+           ORDER BY created_at ASC, id ASC`
+        )
+        .all() as unknown as SqliteMediaRow[];
+      const playlists = db
+        .prepare(
+          `SELECT id, workspace_id, name, description, loop_playlist, created_at, updated_at
+           FROM signage_playlists
+           ORDER BY created_at ASC, id ASC`
+        )
+        .all() as unknown as SqlitePlaylistRow[];
+      const playlistItems = db
+        .prepare(
+          `SELECT id, playlist_id, media_id, sort_order, image_duration_sec, repeat_count, play_until_end, created_at
+           FROM signage_playlist_items
+           ORDER BY playlist_id ASC, sort_order ASC, id ASC`
+        )
+        .all() as unknown as SqlitePlaylistItemRow[];
+      const screens = db
+        .prepare(
+          `SELECT id, workspace_id, slot_number, screen_code, name, platform, device_type,
+                  device_id, paired_from_room_id, token_hash, assigned_playlist_id,
+                  playback_command, playback_state, current_item_id, current_media_id,
+                  current_media_name, current_position_sec, total_playback_sec,
+                  last_sync_at, last_sync_error, last_seen_at, revision, created_at, updated_at
+           FROM signage_screens
+           ORDER BY workspace_id ASC, slot_number ASC, id ASC`
+        )
+        .all() as unknown as SqliteScreenRow[];
+      const deviceCache = db
+        .prepare(
+          `SELECT screen_id, media_id, status, sha256, bytes_cached, bytes_total, synced_at, error_message
+           FROM signage_device_cache
+           ORDER BY screen_id ASC, media_id ASC`
+        )
+        .all() as unknown as SqliteDeviceCacheRow[];
+
+      db.exec('COMMIT;');
+      return {
+        migrations,
+        workspaces,
+        media,
+        playlists,
+        playlistItems,
+        screens,
+        deviceCache,
+      };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // Ignore rollback error if transaction not active
+      }
+      throw err;
     }
   }
 
@@ -1425,20 +1599,153 @@ class SqliteSignageRepository implements SignageStore {
   }
 }
 
+export const POSTGRES_SIGNAGE_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS signage_migrations (
+    id TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_workspaces (
+    id TEXT PRIMARY KEY,
+    host_token_hash TEXT NOT NULL,
+    recovery_code_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_media (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
+    original_name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    media_kind TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    format TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    duration_sec DOUBLE PRECISION,
+    width INTEGER,
+    height INTEGER,
+    sha256 TEXT NOT NULL,
+    storage_provider TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    upload_status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_playlists (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    loop_playlist BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_playlist_items (
+    id TEXT PRIMARY KEY,
+    playlist_id TEXT NOT NULL REFERENCES signage_playlists(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES signage_media(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL,
+    image_duration_sec INTEGER NOT NULL DEFAULT 10,
+    repeat_count INTEGER NOT NULL DEFAULT 1,
+    play_until_end BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_screens (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
+    slot_number INTEGER NOT NULL,
+    screen_code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    device_type TEXT NOT NULL,
+    device_id TEXT,
+    paired_from_room_id TEXT,
+    token_hash TEXT,
+    assigned_playlist_id TEXT REFERENCES signage_playlists(id) ON DELETE SET NULL,
+    playback_command TEXT NOT NULL DEFAULT 'play',
+    playback_state TEXT NOT NULL DEFAULT 'idle',
+    current_item_id TEXT,
+    current_media_id TEXT,
+    current_media_name TEXT,
+    current_position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    total_playback_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
+    last_sync_at TEXT,
+    last_sync_error TEXT,
+    last_seen_at TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(workspace_id, slot_number)
+  );
+
+  CREATE TABLE IF NOT EXISTS signage_device_cache (
+    screen_id TEXT NOT NULL REFERENCES signage_screens(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES signage_media(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    bytes_cached BIGINT NOT NULL DEFAULT 0,
+    bytes_total BIGINT NOT NULL DEFAULT 0,
+    synced_at TEXT,
+    error_message TEXT,
+    PRIMARY KEY (screen_id, media_id)
+  );
+`;
+
+export const POSTGRES_SIGNAGE_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS idx_signage_screens_workspace_slot ON signage_screens(workspace_id, slot_number);
+  CREATE INDEX IF NOT EXISTS idx_signage_playlist_items_playlist_sort ON signage_playlist_items(playlist_id, sort_order);
+  CREATE INDEX IF NOT EXISTS idx_signage_media_workspace_created ON signage_media(workspace_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_signage_device_cache_screen ON signage_device_cache(screen_id);
+`;
+
+export function buildPgPoolConfig(connectionString: string, maxOverride?: number) {
+  const envMax = Number(process.env.CASTORA_PG_POOL_MAX);
+  const poolMax =
+    typeof maxOverride === 'number' && maxOverride >= 1
+      ? maxOverride
+      : Number.isFinite(envMax) && envMax >= 10
+        ? Math.min(100, Math.floor(envMax))
+        : 20;
+
+  let ssl: { rejectUnauthorized: boolean } | undefined;
+  try {
+    const parsed = new URL(connectionString);
+    const sslMode = parsed.searchParams.get('sslmode')?.toLowerCase() ?? '';
+    const isRenderExternal = parsed.hostname.endsWith('.render.com');
+    if (
+      process.env.CASTORA_PG_SSL === 'true' ||
+      isRenderExternal ||
+      sslMode === 'require' ||
+      sslMode === 'verify-ca' ||
+      sslMode === 'verify-full'
+    ) {
+      ssl = {
+        rejectUnauthorized: process.env.CASTORA_PG_SSL_REJECT_UNAUTHORIZED === 'true',
+      };
+    }
+  } catch {
+    // Ignore malformed URL here; pg Pool will raise connection error cleanly
+  }
+
+  return {
+    connectionString,
+    max: poolMax,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
+    ...(ssl ? { ssl } : {}),
+  };
+}
+
 class PostgresSignageRepository implements SignageStore {
   readonly dbProvider: SignageDbProvider = 'postgres';
   private readonly pool: Pool;
   private initialized = false;
 
   constructor(connectionString: string) {
-    const envMax = Number(process.env.CASTORA_PG_POOL_MAX);
-    const poolMax = Number.isFinite(envMax) && envMax >= 10 ? Math.min(100, Math.floor(envMax)) : 20;
-    this.pool = new Pool({
-      connectionString,
-      max: poolMax,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 15_000,
-    });
+    this.pool = new Pool(buildPgPoolConfig(connectionString));
     this.pool.on('error', (err) => {
       console.error('[signage-pg] Idle client error:', err.message);
     });
@@ -1446,100 +1753,7 @@ class PostgresSignageRepository implements SignageStore {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    await this.pool.query(`
-      CREATE TABLE IF NOT EXISTS signage_migrations (
-        id TEXT PRIMARY KEY,
-        applied_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_workspaces (
-        id TEXT PRIMARY KEY,
-        host_token_hash TEXT NOT NULL,
-        recovery_code_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_media (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
-        original_name TEXT NOT NULL,
-        display_name TEXT NOT NULL,
-        media_kind TEXT NOT NULL,
-        mime_type TEXT NOT NULL,
-        format TEXT NOT NULL,
-        size_bytes BIGINT NOT NULL,
-        duration_sec DOUBLE PRECISION,
-        width INTEGER,
-        height INTEGER,
-        sha256 TEXT NOT NULL,
-        storage_provider TEXT NOT NULL,
-        storage_key TEXT NOT NULL,
-        upload_status TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_playlists (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL,
-        loop_playlist BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_playlist_items (
-        id TEXT PRIMARY KEY,
-        playlist_id TEXT NOT NULL REFERENCES signage_playlists(id) ON DELETE CASCADE,
-        media_id TEXT NOT NULL REFERENCES signage_media(id) ON DELETE CASCADE,
-        sort_order INTEGER NOT NULL,
-        image_duration_sec INTEGER NOT NULL DEFAULT 10,
-        repeat_count INTEGER NOT NULL DEFAULT 1,
-        play_until_end BOOLEAN NOT NULL DEFAULT TRUE,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_screens (
-        id TEXT PRIMARY KEY,
-        workspace_id TEXT NOT NULL REFERENCES signage_workspaces(id) ON DELETE CASCADE,
-        slot_number INTEGER NOT NULL,
-        screen_code TEXT NOT NULL UNIQUE,
-        name TEXT NOT NULL,
-        platform TEXT NOT NULL,
-        device_type TEXT NOT NULL,
-        device_id TEXT,
-        paired_from_room_id TEXT,
-        token_hash TEXT,
-        assigned_playlist_id TEXT REFERENCES signage_playlists(id) ON DELETE SET NULL,
-        playback_command TEXT NOT NULL DEFAULT 'play',
-        playback_state TEXT NOT NULL DEFAULT 'idle',
-        current_item_id TEXT,
-        current_media_id TEXT,
-        current_media_name TEXT,
-        current_position_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
-        total_playback_sec DOUBLE PRECISION NOT NULL DEFAULT 0,
-        last_sync_at TEXT,
-        last_sync_error TEXT,
-        last_seen_at TEXT,
-        revision INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        UNIQUE(workspace_id, slot_number)
-      );
-
-      CREATE TABLE IF NOT EXISTS signage_device_cache (
-        screen_id TEXT NOT NULL REFERENCES signage_screens(id) ON DELETE CASCADE,
-        media_id TEXT NOT NULL REFERENCES signage_media(id) ON DELETE CASCADE,
-        status TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        bytes_cached BIGINT NOT NULL DEFAULT 0,
-        bytes_total BIGINT NOT NULL DEFAULT 0,
-        synced_at TEXT,
-        error_message TEXT,
-        PRIMARY KEY (screen_id, media_id)
-      );
-    `);
+    await this.pool.query(POSTGRES_SIGNAGE_SCHEMA_SQL);
 
     const now = new Date().toISOString();
     await this.pool.query(
@@ -1565,12 +1779,7 @@ class PostgresSignageRepository implements SignageStore {
         await this.pool.query(`ALTER TABLE signage_screens DROP CONSTRAINT IF EXISTS "${name}"`);
       }
 
-      await this.pool.query(`
-        CREATE INDEX IF NOT EXISTS idx_signage_screens_workspace_slot ON signage_screens(workspace_id, slot_number);
-        CREATE INDEX IF NOT EXISTS idx_signage_playlist_items_playlist_sort ON signage_playlist_items(playlist_id, sort_order);
-        CREATE INDEX IF NOT EXISTS idx_signage_media_workspace_created ON signage_media(workspace_id, created_at);
-        CREATE INDEX IF NOT EXISTS idx_signage_device_cache_screen ON signage_device_cache(screen_id);
-      `);
+      await this.pool.query(POSTGRES_SIGNAGE_INDEXES_SQL);
       await this.pool.query(
         'INSERT INTO signage_migrations (id, applied_at) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING',
         ['002_capacity_15_and_indexes', now]

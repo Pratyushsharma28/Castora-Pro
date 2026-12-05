@@ -8,6 +8,7 @@ import { normalizeDeviceType } from './roomManager.ts';
 import { SlidingWindowRateLimiter, verifyConstantTimeSecret } from './security.ts';
 import type { SignageObjectStorage } from './objectStorage.ts';
 import type { PlaylistItemInput, SignageStore } from './signageDatabase.ts';
+import { SignageMigrationService } from './signageMigration.ts';
 import {
   DEFAULT_IMAGE_DURATION_SEC,
   DEFAULT_MAX_CONCURRENT_MEDIA_STREAMS,
@@ -57,14 +58,22 @@ export interface SignageRouterOptions {
   store: SignageStore;
   storage: SignageObjectStorage;
   maxFileSizeBytes?: number;
+  migrationService?: SignageMigrationService;
+  migrationAuthFailMaxAttempts?: number;
+  migrationAuthFailWindowMs?: number;
+}
+
+function extractBearerHeaderToken(req: Request): string {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
 }
 
 function extractToken(req: Request): string {
-  const auth = req.headers.authorization;
-  if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
-    const token = auth.slice(7).trim();
-    if (token) return token;
-  }
+  const headerToken = extractBearerHeaderToken(req);
+  if (headerToken) return headerToken;
   const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
   return queryToken;
 }
@@ -157,6 +166,13 @@ export function createSignageRouter(options: SignageRouterOptions): {
   // 35 claims/min per IP safely allows all 15 TVs behind one shared venue NAT IP to pair simultaneously
   const claimRateLimiter = new SlidingWindowRateLimiter(35, 60_000);
   const recoverRateLimiter = new SlidingWindowRateLimiter(8, 60_000);
+  const migrationAuthFailLimiter = new SlidingWindowRateLimiter(
+    options.migrationAuthFailMaxAttempts ?? 5,
+    options.migrationAuthFailWindowMs ?? 15 * 60_000
+  );
+  const migrationRequestLimiter = new SlidingWindowRateLimiter(30, 60_000);
+  const migrationService =
+    options.migrationService ?? new SignageMigrationService({ store, storage });
 
   const MAX_SSE_SUBSCRIBERS = 200;
   const subscribers = new Set<SseSubscriber>();
@@ -1406,6 +1422,114 @@ export function createSignageRouter(options: SignageRouterOptions): {
     } catch (error) {
       console.error('[signage] Player sync failed:', error);
       res.status(500).json({ error: 'INTERNAL_ERROR', message: 'Failed to record player sync status' });
+    }
+  });
+
+  // --- Authenticated Admin Database Migration Endpoints ---
+  function authorizeMigrationAdmin(req: Request, res: Response): boolean {
+    const clientIp = getClientIp(req);
+    const reqRate = migrationRequestLimiter.consume(`mig-req:${clientIp}`);
+    if (!reqRate.allowed) {
+      res.setHeader('Retry-After', Math.ceil(reqRate.retryAfterMs / 1000).toString());
+      res.status(429).json({
+        error: 'RATE_LIMITED',
+        message: 'Too many migration requests. Try again shortly.',
+      });
+      return false;
+    }
+
+    const authFailKey = `mig-auth:${clientIp}`;
+    const failCheck = migrationAuthFailLimiter.check(authFailKey);
+    if (!failCheck.allowed) {
+      res.setHeader('Retry-After', Math.ceil(failCheck.retryAfterMs / 1000).toString());
+      res.status(429).json({
+        error: 'RATE_LIMITED',
+        message: 'Too many failed migration authentication attempts. Try again later.',
+      });
+      return false;
+    }
+
+    if (!migrationService.isSecretConfigured()) {
+      res.status(503).json({
+        error: 'MIGRATION_NOT_CONFIGURED',
+        message: 'CASTORA_MIGRATION_SECRET is not configured on the server.',
+      });
+      return false;
+    }
+
+    const token = extractBearerHeaderToken(req);
+    if (!token) {
+      res.status(401).json({
+        error: 'UNAUTHORIZED',
+        message: 'Authorization Bearer CASTORA_MIGRATION_SECRET token required',
+      });
+      return false;
+    }
+
+    if (!verifyConstantTimeSecret(token, migrationService.getConfiguredSecret())) {
+      const consumed = migrationAuthFailLimiter.consume(authFailKey);
+      if (!consumed.allowed) {
+        res.setHeader('Retry-After', Math.ceil(consumed.retryAfterMs / 1000).toString());
+      }
+      res.status(403).json({
+        error: 'UNAUTHORIZED',
+        message: 'Invalid migration secret token',
+      });
+      return false;
+    }
+
+    return true;
+  }
+
+  router.get('/admin/migration/status', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!authorizeMigrationAdmin(req, res)) return;
+    try {
+      const status = await migrationService.getStatus();
+      res.status(200).json(status);
+    } catch (error) {
+      console.error(
+        '[signage] Migration status check failed:',
+        error instanceof Error ? error.message : 'Unexpected error'
+      );
+      res.status(500).json({
+        error: 'INTERNAL_ERROR',
+        message: 'Failed to inspect migration status',
+      });
+    }
+  });
+
+  router.post('/admin/migrate-to-postgres', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!authorizeMigrationAdmin(req, res)) return;
+
+    const body = (req.body ?? {}) as { dryRun?: unknown };
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      res.status(400).json({
+        error: 'INVALID_REQUEST',
+        message: 'Optional dryRun field must be a boolean',
+      });
+      return;
+    }
+
+    try {
+      const result = await migrationService.migrateToPostgres({
+        dryRun: body.dryRun === true,
+      });
+      if (!result.ok) {
+        res.status(result.statusCode).json(result);
+        return;
+      }
+      res.status(200).json(result);
+    } catch (error) {
+      console.error(
+        '[signage] Unexpected migration error:',
+        error instanceof Error ? error.message : 'Unexpected error'
+      );
+      res.status(500).json({
+        error: 'INTERNAL_ERROR',
+        message: 'Migration execution failed unexpectedly',
+      });
     }
   });
 

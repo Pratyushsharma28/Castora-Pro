@@ -1,6 +1,7 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -34,12 +35,19 @@ export interface ObjectStreamResult {
   rangeEnd: number;
 }
 
+export interface ObjectHeadResult {
+  exists: boolean;
+  contentLength?: number;
+  etag?: string;
+}
+
 export interface SignageObjectStorage {
   readonly provider: SignageStorageProvider;
   readonly persistent: boolean;
   readonly bucketName: string | null;
   readonly warning: string | null;
   putObjectFromFile(params: PutObjectParams): Promise<void>;
+  headObject(key: string): Promise<ObjectHeadResult>;
   getObjectStream(params: GetObjectRangeParams): Promise<ObjectStreamResult | null>;
   deleteObject(key: string): Promise<void>;
 }
@@ -94,6 +102,31 @@ class S3ObjectStorage implements SignageObjectStorage {
         },
       })
     );
+  }
+
+  async headObject(key: string): Promise<ObjectHeadResult> {
+    const safeKey = sanitizeStorageKey(key);
+    try {
+      const res = await this.client.send(
+        new HeadObjectCommand({
+          Bucket: this.bucketName,
+          Key: safeKey,
+        })
+      );
+      return {
+        exists: true,
+        contentLength: typeof res.ContentLength === 'number' ? res.ContentLength : undefined,
+        etag: res.ETag,
+      };
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number }; name?: string })
+        ?.$metadata?.httpStatusCode;
+      const errName = (error as { name?: string })?.name;
+      if (status === 404 || errName === 'NotFound' || errName === 'NoSuchKey') {
+        return { exists: false };
+      }
+      throw error;
+    }
   }
 
   async getObjectStream(params: GetObjectRangeParams): Promise<ObjectStreamResult | null> {
@@ -205,6 +238,25 @@ class LocalDiskObjectStorage implements SignageObjectStorage {
     await fs.promises.copyFile(params.filePath, destPath);
   }
 
+  async headObject(key: string): Promise<ObjectHeadResult> {
+    const fullPath = this.resolveSafePath(key);
+    try {
+      const stat = await fs.promises.stat(fullPath);
+      if (!stat.isFile()) {
+        return { exists: false };
+      }
+      return {
+        exists: true,
+        contentLength: stat.size,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { exists: false };
+      }
+      throw error;
+    }
+  }
+
   async getObjectStream(params: GetObjectRangeParams): Promise<ObjectStreamResult | null> {
     const fullPath = this.resolveSafePath(params.key);
     let stat: fs.Stats;
@@ -270,6 +322,10 @@ class UnconfiguredProductionObjectStorage implements SignageObjectStorage {
 
   async putObjectFromFile(): Promise<void> {
     throw new Error('STORAGE_NOT_CONFIGURED');
+  }
+
+  async headObject(): Promise<ObjectHeadResult> {
+    return { exists: false };
   }
 
   async getObjectStream(): Promise<ObjectStreamResult | null> {

@@ -16,6 +16,7 @@ import {
 } from './apps/server/signalingGateway.ts';
 import { createSignageObjectStorage } from './apps/server/objectStorage.ts';
 import { createSignageDatabase } from './apps/server/signageDatabase.ts';
+import { SignageMigrationService, type PgPoolFactory } from './apps/server/signageMigration.ts';
 import { createSignageRouter } from './apps/server/signageRoutes.ts';
 import type {
   BackendHealthStatus,
@@ -64,6 +65,10 @@ export interface CastoraServerOptions {
   signageDbPath?: string;
   signageStorageDir?: string;
   maxSignageFileBytes?: number;
+  migrationDatabaseUrl?: string;
+  migrationSecret?: string;
+  migrationPoolFactory?: PgPoolFactory;
+  migrationAuthFailMaxAttempts?: number;
 }
 
 function resolveTlsCredentials(): { cert: Buffer; key: Buffer } | null {
@@ -228,10 +233,23 @@ export async function startCastoraServer(options: CastoraServerOptions = {}) {
     sqlitePath: options.signageDbPath,
   });
   await signageStore.init();
+  const migrationService = new SignageMigrationService({
+    store: signageStore,
+    storage: signageStorage,
+    ...(options.migrationDatabaseUrl !== undefined
+      ? { getMigrationDatabaseUrl: () => options.migrationDatabaseUrl ?? '' }
+      : {}),
+    ...(options.migrationSecret !== undefined
+      ? { getMigrationSecret: () => options.migrationSecret ?? '' }
+      : {}),
+    ...(options.migrationPoolFactory ? { poolFactory: options.migrationPoolFactory } : {}),
+  });
   const signageMount = createSignageRouter({
     store: signageStore,
     storage: signageStorage,
     maxFileSizeBytes: options.maxSignageFileBytes,
+    migrationService,
+    migrationAuthFailMaxAttempts: options.migrationAuthFailMaxAttempts,
   });
 
   // --- REST API Routes ---

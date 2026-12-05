@@ -30,6 +30,10 @@ services:
         value: "3600"
       - key: CASTORA_DATABASE_URL
         sync: false
+      - key: CASTORA_MIGRATION_DATABASE_URL
+        sync: false
+      - key: CASTORA_MIGRATION_SECRET
+        sync: false
       - key: CASTORA_S3_BUCKET
         sync: false
       - key: CASTORA_S3_REGION
